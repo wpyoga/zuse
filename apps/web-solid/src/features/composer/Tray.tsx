@@ -5,11 +5,13 @@ import { navigate, view } from "@/core/view";
 import { ProjectCreationNotice } from "@/features/projects/CreationNotice";
 import { writeClipboard } from "@/ui/clipboard";
 import { Icon } from "@/ui/Icon";
+import { AttachmentFile } from "@/ui/AttachmentFile";
+import { AttachmentDetails } from "@/ui/AttachmentDetails";
 import { Spinner, toast } from "@/ui/primitives";
 import { Dialog } from "@kobalte/core/dialog";
 import { type JSX } from "@solidjs/web";
 import { createEffect, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
-import { deviceOnline, draftSpace, resolve, selectedChat } from "./catalog";
+import { deviceOnline, draftSpace, resolve, selectedChat, targetDeviceId } from "./catalog";
 import { attachmentsFor, clearFailure, composer, draftFor, focusComposer, removeDraftAnnotation, removeAttachment, setComposer } from "./drafts";
 import { cancelLogin, login, providerName, reopenLoginPage, signsIn, startLogin, submitLoginCode } from "./login";
 import { beginQueueEdit, cancelQueueEdit, commitQueueEdit, queueEdit, queueTitle, type QueuedMessage } from "./queueEdit";
@@ -351,20 +353,16 @@ function AttachmentsRow() {
             // A rejected or unreadable image falls back to the file chip, which can show the error.
             const [broken, setBroken] = createSignal(false);
             const preview = () => (item.error || broken() ? undefined : item.preview);
+            const details = () => <AttachmentDetails name={item.name} size={item.size} status={item.error ? "Upload failed" : state() === "uploading" ? "Uploading…" : undefined} />;
             return (
               <div class={["cmp-thumb", { "cmp-thumb-file": !preview() }]}  data-state={state()} role="listitem" title={item.error ?? item.name} aria-label={label()}>
-                <Show when={preview()} fallback={<><Icon name="document" size={14} /><span class="cmp-truncate">{item.name}</span></>}>
+                <Show when={preview()} fallback={<AttachmentFile class="cmp-file-open" name={item.name} path={item.error ? undefined : item.path} device={targetDeviceId()} download={false}><span class="cmp-attachment-icon"><Show when={state() === "uploading"} fallback={<Icon name={item.error ? "alert-circle" : "document"} size={20} />}><Spinner label="Uploading" /></Show></span>{details()}</AttachmentFile>}>
                   {(src) => (
                     <button type="button" class="cmp-thumb-open" aria-label={`Preview ${item.name}`} onClick={() => setLightbox({ src: src(), name: item.name })}>
-                      <img src={src()} alt="" onError={() => setBroken(true)} />
+                      <span class="cmp-attachment-image"><img src={src()} alt="" onError={() => setBroken(true)} /><Show when={state() === "uploading"}><span class="cmp-thumb-overlay"><Spinner label="Uploading" /></span></Show></span>{details()}
                     </button>
                   )}
                 </Show>
-                <Show when={state() === "uploading" && preview()}>
-                  <span class="cmp-thumb-overlay"><Spinner label="Uploading" /></span>
-                </Show>
-                <Show when={state() === "uploading" && !preview()}><Spinner label="Uploading" /></Show>
-                <Show when={state() === "error"}><Icon name="alert-circle" size={12} style={{ color: "var(--danger)" }} /></Show>
                 <button type="button" class="cmp-thumb-remove" aria-label={`Remove ${item.name}`} onClick={() => {
                   removeAttachment(key(), item.id);
                   focusComposer();

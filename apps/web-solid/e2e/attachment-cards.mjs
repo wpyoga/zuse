@@ -1,0 +1,89 @@
+// Sent attachment cards against a disposable profile and scripted agent.
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import assert from 'node:assert/strict';
+import { buildApp, openBrowser, repo, startEngine } from './harness.mjs';
+import { agentPath, writeComposerAgent } from './composer-fixture.mjs';
+
+const scratch = mkdtempSync(join(repo, 'tmp', 'attachment-cards-'));
+const home = join(scratch, 'home');
+mkdirSync(home);
+const fixtures = [
+  ['Wiring-diagram-resources-and-long-file-name.pdf', '%PDF-1.4'],
+  ['资源与解压说明-with-a-long-filename.txt', 'Test attachment'],
+  ['archive.tar.gz', 'Archive fixture'],
+  ['export.json', 'x'.repeat(251 * 1024)],
+  ['archlinux.iso.sha256sum', 'Checksum fixture'],
+  ['picture.png', Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')],
+];
+const paths = fixtures.map(([name, bytes]) => { const path = join(scratch, name); writeFileSync(path, bytes); return path; });
+const engine = await startEngine({ assets: process.env.ZUSE_ASSETS ?? buildApp(), env: { HOME: home } });
+writeComposerAgent(agentPath(engine.root));
+const minimumFont = Number(process.env.ZUSE_MIN_FONT_SIZE ?? 0);
+const page = await openBrowser(engine.url, { width: 1280, height: 820, args: minimumFont ? [`--blink-settings=minimumFontSize=${minimumFont},minimumLogicalFontSize=${minimumFont}`] : [] });
+const E = expression => page.eval(expression);
+try {
+  await page.waitFor(`window.__zuse?.state.connection.kind === 'connected' && window.__zuse.state.workspaceSynced`);
+  if (minimumFont) assert.ok(await E(`(() => { const probe = document.createElement('span'); probe.style.cssText = 'position:absolute;font-size:1px;line-height:normal'; probe.textContent = 'Test'; document.body.append(probe); const height = probe.getBoundingClientRect().height; probe.remove(); return height >= ${minimumFont}; })()`), 'Chrome minimum font size is active');
+  await page.press('.cmp-onboarding .cmp-link');
+  await page.waitFor(`document.querySelector('.cmp-heading')?.textContent === 'What should we build today?'`);
+  // Choose the scripted agent explicitly; discovery can otherwise select a host-installed agent.
+  await page.press('.cmp-model');
+  await page.waitFor(`document.querySelector('[aria-label="Search models"]') !== null`);
+  await page.type('sonnet');
+  await page.waitFor(`[...document.querySelectorAll('.cmp-model-row')].some(e => e.textContent.includes('Sonnet'))`);
+  await E(`[...document.querySelectorAll('.cmp-model-row')].find(e => e.textContent.includes('Sonnet')).click(); true`);
+  await page.waitFor(`document.querySelector('.cmp-model')?.textContent.includes('Sonnet')`);
+  const doc = await page.call('DOM.getDocument', {});
+  const input = await page.call('DOM.querySelector', { nodeId: doc.result.root.nodeId, selector: '.cmp-root input[type=file]' });
+  // Hold actual upload RPCs so status/type layout is checked before completion.
+  await E(`(() => {
+    window.__attachmentSend = WebSocket.prototype.send;
+    window.__heldAttachmentUploads = [];
+    WebSocket.prototype.send = function(data) {
+      let frame; try { frame = JSON.parse(data); } catch {}
+      if (frame?.method === 'UploadChunk') { window.__heldAttachmentUploads.push([this, data]); return; }
+      return window.__attachmentSend.call(this, data);
+    };
+    return true;
+  })()`);
+  await page.call('DOM.setFileInputFiles', { nodeId: input.result.nodeId, files: paths });
+  await page.waitFor(`document.querySelectorAll('.cmp-thumb[data-state=uploading]').length === 6`);
+  assert.ok(await E(`[...document.querySelectorAll('.cmp-thumb .attachment-details')].every(e => e.querySelector('.attachment-meta').title === e.querySelector('.attachment-name').title)`));
+  assert.ok(await E(`[...document.querySelectorAll('.cmp-thumb .attachment-type')].every(e => e.textContent && e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= e.parentElement.getBoundingClientRect().right + 1)`));
+  assert.ok(await E(`[...document.querySelectorAll('.cmp-thumb .attachment-type')].some(e => e.textContent === 'JSON') && [...document.querySelectorAll('.cmp-thumb .attachment-type')].some(e => e.textContent === 'SHA256SUM')`));
+  if (process.env.ZUSE_SHOTS) await page.screenshot(join(process.env.ZUSE_SHOTS, 'attachment-types-uploading.png'));
+  await E(`(() => { WebSocket.prototype.send = window.__attachmentSend; for (const [socket, data] of window.__heldAttachmentUploads) socket.send(data); return true; })()`);
+  await page.waitFor(`document.querySelectorAll('.cmp-thumb[data-state=ready]').length === 6`);
+  assert.ok(await E(`[...document.querySelectorAll('.cmp-thumb .attachment-status')].every(e => e.scrollWidth <= e.clientWidth && getComputedStyle(e).textOverflow !== 'ellipsis')`), 'staged file sizes are never truncated');
+  assert.ok(await E(`[...document.querySelectorAll('.cmp-thumb .attachment-status')].some(e => e.textContent === '251 KB')`));
+  await page.press('.cmp-input');
+  await page.type('Check the attached files.');
+  await page.key('Enter', 'Enter', 13);
+  await page.waitFor(`document.querySelectorAll('.t-attachments .t-attachment-card').length === 6`, 30000);
+  for (const width of [1280, 390]) {
+    await page.call('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 1, mobile: false });
+    await page.waitFor(`[...document.querySelectorAll('.t-attachment-card .attachment-name')].some(e => e.textContent.includes('…'))`);
+    const geometry = await E(`[...document.querySelectorAll('.t-attachment-card')].map(e => ({ width: e.offsetWidth, height: e.offsetHeight, text: e.textContent }))`);
+    assert.ok(geometry.every(e => e.width === 192 && e.height >= 64), JSON.stringify({ viewport: width, geometry }));
+    assert.ok(await E(`[...document.querySelectorAll('.t-attachment-card .attachment-name')].every(e => parseFloat(getComputedStyle(e).fontSize) >= 12 && !/\.(pdf|txt|gz|png)$/.test(e.textContent))`));
+    assert.ok(await E(`[...document.querySelectorAll('.t-attachment-card .attachment-name')].every(e => { const range = document.createRange(); range.selectNodeContents(e); return range.getBoundingClientRect().width <= e.clientWidth + 1; })`), 'filename truncation fits the rendered font size');
+    await page.waitFor(`[...document.querySelectorAll('.t-attachment-card .attachment-meta')].some(e => e.textContent === '15 B · TXT')`);
+    assert.ok(await E(`[...document.querySelectorAll('.t-attachment-card .attachment-meta')].some(e => e.textContent.endsWith('TAR.GZ'))`));
+    assert.ok(await E(`[...document.querySelectorAll('.t-attachment-card .attachment-details')].every(e => e.querySelector('.attachment-meta').title === e.querySelector('.attachment-name').title)`));
+    assert.ok(await E(`[...document.querySelectorAll('.t-attachment-card .attachment-type')].every(e => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= e.parentElement.getBoundingClientRect().right + 1)`));
+    assert.ok(await E(`[...document.querySelectorAll('.t-attachment-card .attachment-status')].every(e => e.scrollWidth <= e.clientWidth && getComputedStyle(e).textOverflow !== 'ellipsis' && e.getBoundingClientRect().right <= e.closest('.t-attachment-card').getBoundingClientRect().right)`), 'sent file sizes are never truncated');
+    assert.equal(await E(`document.querySelectorAll('.t-attachment-card [aria-label^="Download "]').length`), 6);
+    if (process.env.ZUSE_SHOTS) await page.screenshot(join(process.env.ZUSE_SHOTS, `sent-attachment-cards-${width}.png`));
+  }
+  // Restore the viewport before exercising the file preview.
+  await page.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 820, deviceScaleFactor: 1, mobile: false });
+  await E(`document.querySelector('.t-attachment-card [aria-label="Open 资源与解压说明-with-a-long-filename.txt"]').click(); true`);
+  await page.waitFor(`document.querySelector('.attachment-text')?.textContent === 'Test attachment'`);
+  console.log('Sent attachment card layout, filename/type separation, sizes and text preview: passed');
+} catch (error) {
+  if (process.env.ZUSE_SHOTS) await page.screenshot(join(process.env.ZUSE_SHOTS, 'attachment-cards-failure.png'));
+  throw error;
+} finally {
+  await page.close(); await engine.close(); rmSync(scratch, { recursive: true, force: true });
+}

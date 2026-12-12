@@ -1,7 +1,7 @@
 import { rpc } from "@/core/connection";
 import { M } from "@/core/methods";
 import { Button, Spinner } from "@/ui/primitives";
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { Empty } from "../parts";
 import { readErrorText, type Target } from "../store";
 import type { WorkspaceFileText } from "../types";
@@ -10,6 +10,17 @@ import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 
 export function PdfPreview(props: { target: Target; file: WorkspaceFileText }) {
+  const load = createMemo(() => {
+    const { chatId, deviceId: targetDeviceId } = props.target;
+    const { path, checkoutId, contentHash } = props.file;
+    return (cancelled: () => boolean) => readPdf((offset, expectedCheckoutId, expectedContentHash) => rpc.call<FileChunk>(M.READ_WORKSPACE_FILE_CHUNK, {
+      chatId, targetDeviceId, path, offset, expectedCheckoutId, expectedContentHash,
+    }), checkoutId, contentHash ?? null, cancelled);
+  });
+  return <PdfDocumentPreview load={load()} />;
+}
+
+export function PdfDocumentPreview(props: { load: (cancelled: () => boolean) => Promise<Uint8Array> }) {
   const [page, setPage] = createSignal(1);
   const [pages, setPages] = createSignal(0);
   const [error, setError] = createSignal<string | null>(null);
@@ -24,7 +35,7 @@ export function PdfPreview(props: { target: Target; file: WorkspaceFileText }) {
   let renderChain = Promise.resolve();
 
   onCleanup(() => { disposed = true; generation++; rendering?.cancel(); void loading?.destroy(); });
-  createEffect(() => [props.file.path, props.file.contentHash, props.target.chatId, props.target.deviceId, props.file.checkoutId, attempt()] as const, ([path, hash, chatId, targetDeviceId, checkout]) => {
+  createEffect(() => [props.load, attempt()] as const, ([load]) => {
     const current = ++generation;
     let stale = false;
     const cancelled = () => disposed || stale || current !== generation;
@@ -34,9 +45,7 @@ export function PdfPreview(props: { target: Target; file: WorkspaceFileText }) {
     setError(null); setBusy(true); setPages(0); setPage(1);
     void (async () => {
       try {
-        const data = await readPdf((offset, expectedCheckoutId, expectedContentHash) => rpc.call<FileChunk>(M.READ_WORKSPACE_FILE_CHUNK, {
-          chatId, targetDeviceId, path, offset, expectedCheckoutId, expectedContentHash,
-        }), checkout, hash ?? null, cancelled);
+        const data = await load(cancelled);
         const pdfjs = await import("pdfjs-dist");
         if (cancelled()) return;
         pdfjs.GlobalWorkerOptions.workerSrc = pdfWorker;
