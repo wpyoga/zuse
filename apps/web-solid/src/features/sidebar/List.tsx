@@ -2,7 +2,7 @@
 // Every item has an exact height from the model, so nothing is measured.
 import { CloudActivityRow } from "./CloudActivityRow";
 import { state } from "@/core/store";
-import { sidebarVisible, view } from "@/core/view";
+import { revealChatId, setRevealChatId, sidebarVisible, view } from "@/core/view";
 import { Icon } from "@/ui/Icon";
 import { createVirtualizer, defaultRangeExtractor } from "@/ui/virtualizer";
 import { ContextMenu } from "@kobalte/core/context-menu";
@@ -310,22 +310,31 @@ export function List(props: { scroller: () => HTMLElement | undefined; margin: n
   let firstSelection = true;
   let lastSelection: string | null | undefined;
   let selectionFrame: number | undefined;
+  const rowIndex = (selected: string | null | undefined) =>
+    selected ? items().findIndex((item) => (item.kind === "row" && item.chatId === selected) || (item.kind === "cloud" && item.entry.id === selected)) : -1;
   createEffect(() => {
     const id = view.selectedChatId;
     const open = id ? state.chats[id] : undefined;
     const selected = open?.threadId ?? id;
     return {
       id: selected,
-      index: selected ? items().findIndex((item) => (item.kind === "row" && item.chatId === selected) || (item.kind === "cloud" && item.entry.id === selected)) : -1,
+      index: rowIndex(selected),
       ready: mounted() && props.height > 0 && sidebarVisible(),
       margin: props.margin,
+      revealing: !!id && revealChatId() === id,
     };
-  }, ({ id, index, ready }) => {
+  }, ({ id, index, ready, revealing }) => {
     cancelAnimationFrame(selectionFrame ?? 0);
     if (!ready || id === lastSelection) return;
     if (!id) {
       firstSelection = false;
       lastSelection = null;
+      return;
+    }
+    // The reveal below owns the scroll of a chat the user just created.
+    if (revealing) {
+      firstSelection = false;
+      lastSelection = id;
       return;
     }
     if (index < 0) return;
@@ -336,6 +345,42 @@ export function List(props: { scroller: () => HTMLElement | undefined; margin: n
       lastSelection = id;
     });
   });
+  // A chat the user just created: its row moves while the run starts, so each layout change
+  // centers it again. Leaving the chat or scrolling the sidebar by hand ends this.
+  let revealFrame: number | undefined;
+  createEffect(() => {
+    const id = revealChatId();
+    const open = id ? state.chats[id] : undefined;
+    const selected = open?.threadId ?? id;
+    return {
+      id,
+      selected,
+      current: view.selectedChatId,
+      index: rowIndex(selected),
+      ready: mounted() && props.height > 0 && sidebarVisible(),
+      margin: props.margin,
+    };
+  }, ({ id, selected, current, index, ready }) => {
+    cancelAnimationFrame(revealFrame ?? 0);
+    if (!id) return;
+    if (current !== id) {
+      setRevealChatId(null);
+      return;
+    }
+    if (!ready || index < 0) return;
+    revealFrame = requestAnimationFrame(() => {
+      const latest = rowIndex(selected);
+      if (latest >= 0) virtualizer.scrollToIndex(latest, { align: "center" });
+    });
+  });
+  createEffect(() => (revealChatId() ? props.scroller() : undefined), (slab) => {
+    if (!slab) return;
+    const stop = () => setRevealChatId(null);
+    const events = ["wheel", "touchmove", "pointerdown", "keydown"] as const;
+    for (const name of events) slab.addEventListener(name, stop, { passive: true });
+    return () => { for (const name of events) slab.removeEventListener(name, stop); };
+  });
+  onCleanup(() => cancelAnimationFrame(revealFrame ?? 0));
   onCleanup(() => cancelAnimationFrame(selectionFrame ?? 0));
   // A new query shows the first result. When the content above the list is taller than the slab, scroll to the search box instead of the very top, so it stays in view.
   createEffect(query, () => {
